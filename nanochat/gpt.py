@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE
 from nanochat.optim import MuonAdamW
@@ -162,6 +163,9 @@ class GPT(nn.Module):
         """
         super().__init__()
         self.config = config
+        # Training memory optimizations (runtime-only, not serialized in GPTConfig)
+        self.ce_chunk_size = 4096
+        self.grad_checkpoint_every = 0
         # Compute per-layer window sizes for sliding window attention
         # window_size is (left, right) tuple: (-1, 0) for full context, (N, 0) for sliding window
         self.window_sizes = self._compute_window_sizes(config)
@@ -342,10 +346,10 @@ class GPT(nn.Module):
         """
         The number of parameters that participate in matmuls with the token stream,
         i.e. contribute 2 FLOPs/param to the forward pass. Counted structurally: every
-        matmul in this model goes through the Linear class, while non-matmul params
+        matmul in this model goes through an nn.Linear subclass, while non-matmul params
         (embeddings = lookups, per-layer scalars) are nn.Embedding or raw Parameters.
         """
-        matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, Linear))
+        matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
         return matmul_params
 
     def estimate_decode_flops(self, context_len):
@@ -496,10 +500,14 @@ class GPT(nn.Module):
         n_layer = self.config.n_layer
         backout_layer = n_layer // 2  # cache at halfway point
         x_backout = None
+        can_ckpt = self.training and torch.is_grad_enabled() and kv_cache is None and self.grad_checkpoint_every > 0
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
-            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
+            if can_ckpt and (i % self.grad_checkpoint_every == 0):
+                x = checkpoint(block, x, ve, cos_sin, self.window_sizes[i], kv_cache, use_reentrant=False)
+            else:
+                x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
             if i == backout_layer:
                 x_backout = x
         # Subtract mid-layer residual to remove low-level features before logit projection
@@ -507,21 +515,54 @@ class GPT(nn.Module):
             x = x - self.backout_lambda.to(x.dtype) * x_backout
         x = norm(x)
 
-        # Forward the lm_head (compute logits)
+        if targets is not None:
+            # Training / eval loss: chunked cross-entropy avoids materializing full (B*T, V) fp32 logits
+            return self._chunked_cross_entropy(x, targets, loss_reduction=loss_reduction)
+
+        # Inference with KV cache (prefill or decode): only the last token's logits are needed
+        if kv_cache is not None and x.size(1) > 1:
+            x = x[:, -1:, :]
+        return self._compute_logits(x)
+
+    def _compute_logits(self, x):
+        """Project hidden states to softcapped fp32 logits."""
         softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
-        logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
+        logits = self.lm_head(x) # (..., padded_vocab_size)
         logits = logits[..., :self.config.vocab_size] # slice to remove padding
         logits = logits.float() # switch to fp32 for logit softcap and loss computation
-        logits = softcap * torch.tanh(logits / softcap) # squash the logits
+        return softcap * torch.tanh(logits / softcap)
 
-        if targets is not None:
-            # training: given the targets, compute and return the loss
-            # TODO experiment with chunked cross-entropy?
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
-            return loss
-        else:
-            # inference: just return the logits directly
-            return logits
+    def _chunked_cross_entropy(self, x, targets, loss_reduction='mean'):
+        """Compute cross-entropy in token chunks to keep peak logit VRAM bounded."""
+        assert loss_reduction in ('mean', 'none'), f"Unsupported loss_reduction: {loss_reduction}"
+        x_flat = x.reshape(-1, x.size(-1))
+        targets_flat = targets.reshape(-1)
+        chunk_size = self.ce_chunk_size
+
+        if chunk_size <= 0 or x_flat.size(0) <= chunk_size:
+            logits = self._compute_logits(x_flat)
+            loss = F.cross_entropy(logits, targets_flat, ignore_index=-1, reduction=loss_reduction)
+            return loss.view(targets.shape) if loss_reduction == 'none' else loss
+
+        if loss_reduction == 'none':
+            losses = [
+                F.cross_entropy(self._compute_logits(xc), tc, ignore_index=-1, reduction='none')
+                for xc, tc in zip(x_flat.split(chunk_size, dim=0), targets_flat.split(chunk_size, dim=0))
+            ]
+            return torch.cat(losses, dim=0).view(targets.shape)
+
+        def chunk_loss_sum(xc, tc):
+            return F.cross_entropy(self._compute_logits(xc), tc, ignore_index=-1, reduction='sum')
+
+        use_ckpt = torch.is_grad_enabled() and (x_flat.requires_grad or self.lm_head.weight.requires_grad)
+        total_loss = x_flat.new_zeros((), dtype=torch.float32)
+        for xc, tc in zip(x_flat.split(chunk_size, dim=0), targets_flat.split(chunk_size, dim=0)):
+            if use_ckpt:
+                total_loss = total_loss + checkpoint(chunk_loss_sum, xc, tc, use_reentrant=False)
+            else:
+                total_loss = total_loss + chunk_loss_sum(xc, tc)
+        valid_tokens = (targets_flat != -1).sum().clamp(min=1)
+        return total_loss / valid_tokens
 
     @torch.inference_mode()
     def generate(self, tokens, max_tokens, temperature=1.0, top_k=None, seed=42):

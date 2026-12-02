@@ -16,6 +16,8 @@ Fallback to the original if you have very limited data AND long documents:
 https://github.com/karpathy/nanochat/blob/3c3a3d7/nanochat/dataloader.py#L78-L117
 """
 
+from bisect import bisect_right
+
 import torch
 import pyarrow.parquet as pq
 
@@ -99,6 +101,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     batches = _document_batches(split, resume_state_dict, tokenizer_batch_size)
     bos_token = tokenizer.get_bos_token_id()
     doc_buffer = []
+    doc_lens = []
     pq_idx, rg_idx, epoch = 0, 0, 1
 
     def refill_buffer():
@@ -107,6 +110,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
         for tokens in token_lists:
             doc_buffer.append(tokens)
+            doc_lens.append(len(tokens))
 
     # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
     # This gives us contiguous views and a single HtoD transfer
@@ -123,30 +127,29 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         for row_idx in range(B):
             pos = 0
             while pos < row_capacity:
-                # Ensure buffer has documents
-                while len(doc_buffer) < buffer_size:
-                    refill_buffer()
+                # Ensure buffer has documents and stays sorted by length for O(log N) best-fit lookup
+                if len(doc_buffer) < buffer_size:
+                    while len(doc_buffer) < buffer_size:
+                        refill_buffer()
+                    pairs = sorted(zip(doc_lens, doc_buffer), key=lambda x: x[0])
+                    doc_lens = [p[0] for p in pairs]
+                    doc_buffer = [p[1] for p in pairs]
 
                 remaining = row_capacity - pos
 
-                # Find largest doc that fits entirely
-                best_idx = -1
-                best_len = 0
-                for i, doc in enumerate(doc_buffer):
-                    doc_len = len(doc)
-                    if doc_len <= remaining and doc_len > best_len:
-                        best_idx = i
-                        best_len = doc_len
+                # Find largest doc that fits entirely via binary search
+                best_idx = bisect_right(doc_lens, remaining) - 1
 
                 if best_idx >= 0:
+                    doc_lens.pop(best_idx)
                     doc = doc_buffer.pop(best_idx)
                     doc_len = len(doc)
                     row_buffer[row_idx, pos:pos + doc_len] = torch.tensor(doc, dtype=torch.long)
                     pos += doc_len
                 else:
-                    # No doc fits - crop shortest in buffer to fill remaining and minimize waste
-                    shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
-                    doc = doc_buffer.pop(shortest_idx)
+                    # No doc fits - crop shortest (index 0 in sorted buffer) to fill remaining
+                    doc_lens.pop(0)
+                    doc = doc_buffer.pop(0)
                     row_buffer[row_idx, pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.long)
                     pos += remaining
 

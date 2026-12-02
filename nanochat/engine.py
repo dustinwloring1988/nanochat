@@ -96,21 +96,24 @@ class KVCache:
         self.n_heads = num_heads
         self.head_dim = head_dim
         # Pre-allocate cache tensors: (n_layers, B, T, H, D)
-        self.k_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
-        self.v_cache = torch.zeros(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
-        # Current sequence length per batch element (FA3 needs int32)
+        # Use torch.empty to avoid zero-initializing gigabytes of memory before overwriting
+        self.k_cache = torch.empty(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
+        self.v_cache = torch.empty(num_layers, batch_size, seq_len, num_heads, head_dim, device=device, dtype=dtype)
+        # Current sequence length per batch element (FA3 needs int32); mirror on CPU to avoid sync in get_pos()
         self.cache_seqlens = torch.zeros(batch_size, dtype=torch.int32, device=device)
+        self._pos = 0
         # Previous token's normalized embedding for smear (set by model forward pass)
         self.prev_embedding = None
 
     def reset(self):
         """Reset cache to empty state."""
         self.cache_seqlens.zero_()
+        self._pos = 0
         self.prev_embedding = None
 
     def get_pos(self):
         """Get current position (assumes all batch elements at same position)."""
-        return self.cache_seqlens[0].item()
+        return self._pos
 
     def get_layer_cache(self, layer_idx):
         """Return (k_cache, v_cache) views for a specific layer."""
@@ -119,6 +122,7 @@ class KVCache:
     def advance(self, num_tokens):
         """Advance the cache position by num_tokens."""
         self.cache_seqlens += num_tokens
+        self._pos += num_tokens
 
     def prefill(self, other):
         """
@@ -132,6 +136,7 @@ class KVCache:
         self.k_cache[:, :, :other_pos, :, :] = other.k_cache[:, :, :other_pos, :, :]
         self.v_cache[:, :, :other_pos, :, :] = other.v_cache[:, :, :other_pos, :, :]
         self.cache_seqlens.fill_(other_pos)
+        self._pos = other_pos
         # Copy smear state: expand batch=1 prev_embedding to num_samples
         if other.prev_embedding is not None:
             self.prev_embedding = other.prev_embedding.expand(self.batch_size, -1, -1).clone()

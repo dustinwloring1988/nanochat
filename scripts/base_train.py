@@ -50,8 +50,12 @@ parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["ro
 parser.add_argument("--depth", type=int, default=20, help="depth of the Transformer model")
 parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
 parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
+parser.add_argument("--gqa-ratio", type=int, default=2, help="grouped-query attention ratio n_head // n_kv_head (1=MHA, 2=2:1 GQA)")
 parser.add_argument("--max-seq-len", type=int, default=2048, help="max context length")
 parser.add_argument("--window-pattern", type=str, default="SSSL", help="sliding window pattern tiled across layers: L=full, S=half context (e.g. 'SSL')")
+# Memory efficiency
+parser.add_argument("--ce-chunk-size", type=int, default=4096, help="token chunk size for cross-entropy loss (0 = unchunked)")
+parser.add_argument("--grad-checkpoint-every", type=int, default=0, help="activation checkpoint every N transformer blocks (0 = disabled)")
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num-iterations", type=int, default=-1, help="explicit number of optimization steps (-1 = disable)")
 parser.add_argument("--target-flops", type=float, default=-1.0, help="calculate num_iterations to reach target_flops (-1 = disable)")
@@ -100,17 +104,18 @@ use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="nanochat", name=args.run, config=user_config)
 
 # Flash Attention status
-from nanochat.flash_attention import USE_FA3
+from nanochat.flash_attention import USE_FA3, FLASH_ATTN_VERSION
 using_fa3 = USE_FA3
 if using_fa3:
-    print0("✓ Using Flash Attention 3: efficient, new and awesome.")
+    fa_label = "Flash Attention 2" if FLASH_ATTN_VERSION == "fa2" else "Flash Attention 3"
+    print0(f"✓ Using {fa_label}: efficient, new and awesome.")
 else:
     print0("!" * 80)
     if HAS_FA3 and COMPUTE_DTYPE != torch.bfloat16:
-        print0(f"WARNING: Flash Attention 3 only supports bf16, but COMPUTE_DTYPE={COMPUTE_DTYPE}. Using PyTorch SDPA fallback")
+        print0(f"WARNING: Flash Attention only supports bf16, but COMPUTE_DTYPE={COMPUTE_DTYPE}. Using PyTorch SDPA fallback")
     else:
-        print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback")
-    print0("WARNING: Training will be less efficient without FA3")
+        print0("WARNING: Flash Attention not available, using PyTorch SDPA fallback")
+    print0("WARNING: Training will be less efficient without Flash Attention")
     if args.window_pattern != "L":
         print0(f"WARNING: SDPA has no support for sliding window attention (window_pattern='{args.window_pattern}'). Your GPU utilization will be terrible.")
         print0("WARNING: Recommend using --window-pattern L for full context attention without alternating sliding window patterns.")
@@ -128,14 +133,17 @@ print0(f"Vocab size: {vocab_size:,}")
 
 def build_model_meta(depth):
     """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
-    # Model dim is nudged up to nearest multiple of head_dim for clean division
+    # Model dim is nudged up to nearest multiple of head_dim * gqa_ratio for clean head & KV-head division
     # (FA3 requires head_dim divisible by 8, and this guarantees head_dim == args.head_dim exactly)
+    assert args.gqa_ratio >= 1, f"gqa_ratio must be >= 1, got {args.gqa_ratio}"
     base_dim = depth * args.aspect_ratio
-    model_dim = ((base_dim + args.head_dim - 1) // args.head_dim) * args.head_dim
+    align_dim = args.head_dim * args.gqa_ratio
+    model_dim = ((base_dim + align_dim - 1) // align_dim) * align_dim
     num_heads = model_dim // args.head_dim
+    num_kv_heads = num_heads // args.gqa_ratio
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
-        n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
+        n_layer=depth, n_head=num_heads, n_kv_head=num_kv_heads, n_embd=model_dim,
         window_pattern=args.window_pattern,
     )
     with torch.device("meta"):
@@ -149,6 +157,8 @@ model_config_kwargs = asdict(model_config)
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
 model.to_empty(device=device) # 2) All tensors get storage on target device but with uninitialized (garbage) data
 model.init_weights() # 3) All tensors get initialized
+model.ce_chunk_size = args.ce_chunk_size
+model.grad_checkpoint_every = args.grad_checkpoint_every
 
 # If we are resuming, overwrite the model parameters with those of the checkpoint
 base_dir = get_base_dir()
@@ -175,7 +185,13 @@ if args.fp8:
         import torch.nn as nn
 
         # Filter: dims must be divisible by 16 (FP8 hardware requirement) large enough
+        is_ada = torch.cuda.get_device_capability() == (8, 9)
+
         def fp8_module_filter(mod: nn.Module, fqn: str) -> bool:
+            # Compiled FP8 backward through the vocabulary projection can
+            # produce non-finite gradients on Ada. Keep the head in BF16.
+            if is_ada and fqn == "lm_head":
+                return False
             if not isinstance(mod, nn.Linear):
                 return False
             if mod.in_features % 16 != 0 or mod.out_features % 16 != 0:
@@ -189,7 +205,7 @@ if args.fp8:
         convert_to_float8_training(model, config=fp8_config, module_filter_fn=fp8_module_filter)
         num_fp8 = sum(1 for m in model.modules() if 'Float8' in type(m).__name__)
         num_skipped = num_linear - num_fp8
-        print0(f"✓ FP8 training enabled ({args.fp8_recipe} scaling) - converted {num_fp8}/{num_linear} linear layers, skipped {num_skipped} (too small)")
+        print0(f"✓ FP8 training enabled ({args.fp8_recipe} scaling) - converted {num_fp8}/{num_linear} linear layers, skipped {num_skipped}")
 
 # Context manager to temporarily disable FP8 so that model evaluation remains in BF16
 @contextmanager
