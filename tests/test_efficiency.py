@@ -8,6 +8,7 @@ Tests for model training/inference efficiency optimizations:
 - Dataloader O(log N) best-fit packing
 """
 
+import pytest
 import torch
 import torch.nn.functional as F
 from unittest.mock import patch
@@ -180,3 +181,35 @@ def test_dataloader_bestfit_packing():
         assert targets.shape == (4, 32)
         assert (inputs[:, 0] == tok.get_bos_token_id()).all()
         assert state["epoch"] == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for pinned transfers")
+def test_dataloader_cuda_device_stages_batches_in_pinned_memory():
+    tokenizer = _TinyTokenizer()
+
+    def document_batches(*args):
+        for index in range(8):
+            yield [str(index) * 8], (0, index, 1)
+
+    with patch("nanochat.dataloader._document_batches", side_effect=document_batches):
+        cpu_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            tokenizer, B=1, T=8, split="train", device="cpu", buffer_size=1
+        )
+        cuda_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
+            tokenizer, B=1, T=8, split="train", device=torch.device("cuda"), buffer_size=1
+        )
+
+        with patch("nanochat.dataloader.torch.empty", wraps=torch.empty) as allocate:
+            actual = []
+            expected = []
+            for _ in range(8):
+                cuda_x, cuda_y, cuda_state = next(cuda_loader)
+                cpu_x, cpu_y, cpu_state = next(cpu_loader)
+                actual.append((cuda_x.clone(), cuda_y.clone()))
+                expected.append((cpu_x.clone(), cpu_y.clone()))
+                assert cuda_state == cpu_state
+
+        assert any(call.kwargs.get("pin_memory") is True for call in allocate.call_args_list)
+        for (cuda_x, cuda_y), (cpu_x, cpu_y) in zip(actual, expected):
+            torch.testing.assert_close(cuda_x.cpu(), cpu_x)
+            torch.testing.assert_close(cuda_y.cpu(), cpu_y)

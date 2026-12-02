@@ -23,6 +23,13 @@ DEPTH="${NANOCHAT_DEPTH:-12}"
 DEVICE_BATCH_SIZE="${NANOCHAT_DEVICE_BATCH_SIZE:-16}"
 MODEL_TAG="d${DEPTH}"
 
+# Compiled unchunked cross-entropy is faster at the tested d16 microbatch size.
+DEFAULT_CE_CHUNK_SIZE=4096
+if [[ "$DEPTH" == 16 && "$DEVICE_BATCH_SIZE" == 8 ]]; then
+    DEFAULT_CE_CHUNK_SIZE=0
+fi
+CE_CHUNK_SIZE="${NANOCHAT_CE_CHUNK_SIZE:-$DEFAULT_CE_CHUNK_SIZE}"
+
 # -----------------------------------------------------------------------------
 # Python venv setup with uv
 
@@ -69,7 +76,7 @@ echo "Waiting for dataset download to complete..."
 wait $DATASET_DOWNLOAD_PID
 
 # Pretrain on 1 GPU for 1000 steps
-python -m scripts.base_train --depth="$DEPTH" --num-iterations=1000 --device-batch-size="$DEVICE_BATCH_SIZE" --fp8 --eval-every=-1 --core-metric-every=-1 --sample-every=-1 --model-tag="$MODEL_TAG" --run="$WANDB_RUN"
+python -m scripts.base_train --depth="$DEPTH" --num-iterations=1000 --device-batch-size="$DEVICE_BATCH_SIZE" --fp8 --ce-chunk-size="$CE_CHUNK_SIZE" --eval-every=-1 --core-metric-every=-1 --sample-every=-1 --model-tag="$MODEL_TAG" --run="$WANDB_RUN"
 
 # -----------------------------------------------------------------------------
 # SFT (teach the model conversation special tokens, tool use, multiple choice)
