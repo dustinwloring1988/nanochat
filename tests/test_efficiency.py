@@ -16,7 +16,7 @@ from unittest.mock import patch
 from nanochat.common import COMPUTE_DTYPE
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.engine import Engine, KVCache
-from nanochat.fp8 import _to_fp8
+from nanochat.fp8 import Float8Linear, _to_fp8, cache_float8_weights
 from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -159,6 +159,69 @@ def test_fp8_to_fp8_matches_reference():
             opt_fp8, opt_inv = _to_fp8(x, fp8_dtype)
             assert torch.equal(opt_fp8.to(torch.float32), ref_fp8.to(torch.float32))
             assert torch.equal(opt_inv, ref_inv)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9),
+    reason="Requires the tested Ada FP8 kernels",
+)
+@pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("shape", [(128, 256), (1025, 513)])
+def test_triton_fp8_quantization_layouts(fp8_dtype, shape):
+    from nanochat.triton_kernels import quantize_fp8_dual_op, quantize_fp8_op, transpose_copy_op
+
+    x = torch.randn(*shape, device="cuda", dtype=torch.bfloat16).t()
+    expected, expected_scale = _to_fp8(x, fp8_dtype)
+    row, scale = quantize_fp8_op(x, fp8_dtype)
+    dual_row, dual_transpose, dual_scale = quantize_fp8_dual_op(x, fp8_dtype)
+
+    for actual in (row, dual_row):
+        assert actual.is_contiguous()
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    expected_transpose = expected.t().contiguous().view(torch.uint8)
+    assert torch.equal(dual_transpose.view(torch.uint8), expected_transpose)
+    assert torch.equal(transpose_copy_op(row).view(torch.uint8), expected_transpose)
+    torch.testing.assert_close(scale, expected_scale, rtol=0, atol=0)
+    torch.testing.assert_close(dual_scale, expected_scale, rtol=0, atol=0)
+
+    x[0, 0] = float("nan")
+    _, scale = quantize_fp8_op(x, fp8_dtype)
+    assert scale.isnan()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (8, 9),
+    reason="Requires the tested Ada FP8 kernels",
+)
+def test_fp8_weight_cache_matches_uncached_after_optimizer_step():
+    torch.manual_seed(42)
+    reference = Float8Linear(128, 256, bias=False, device="cuda")
+    cached = Float8Linear(128, 256, bias=False, device="cuda")
+    cached.load_state_dict(reference.state_dict())
+    reference_optimizer = torch.optim.SGD(reference.parameters(), lr=1.0)
+    cached_optimizer = torch.optim.SGD(cached.parameters(), lr=1.0)
+    assert cache_float8_weights(cached, cached_optimizer) == 1
+    reference_forward = torch.compile(reference, dynamic=False, fullgraph=True)
+    cached_forward = torch.compile(cached, dynamic=False, fullgraph=True)
+    inputs = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16)
+
+    for _ in range(2):
+        reference_input = inputs.detach().requires_grad_()
+        cached_input = inputs.detach().requires_grad_()
+        expected = reference_forward(reference_input)
+        actual = cached_forward(cached_input)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        expected.float().square().mean().backward()
+        actual.float().square().mean().backward()
+        assert reference.weight.grad.isfinite().all()
+        torch.testing.assert_close(cached_input.grad, reference_input.grad, rtol=0, atol=0)
+        torch.testing.assert_close(cached.weight.grad, reference.weight.grad, rtol=0, atol=0)
+        reference_optimizer.step()
+        cached_optimizer.step()
+        reference_optimizer.zero_grad(set_to_none=True)
+        cached_optimizer.zero_grad(set_to_none=True)
+
+    assert list(cached.state_dict()) == ["weight"]
 
 
 def test_dataloader_bestfit_packing():

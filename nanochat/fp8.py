@@ -69,10 +69,24 @@ subtly different floating-point rounding paths under torch.compile, since Induct
 generates a different graph. Numerics are bitwise identical in eager mode.
 """
 
+import os
+
 import torch
 import torch.nn as nn
 
 from nanochat.common import COMPUTE_DTYPE
+
+_HAS_TRITON = False
+if torch.version.cuda and os.environ.get("NANOCHAT_TRITON_FP8", "1") == "1":
+    try:
+        from nanochat.triton_kernels import (
+            quantize_fp8_dual_op,
+            quantize_fp8_op,
+            transpose_copy_op,
+        )
+        _HAS_TRITON = True
+    except ImportError:
+        pass
 
 # Avoid division by zero when computing scale from an all-zeros tensor
 EPS = 1e-12
@@ -106,6 +120,56 @@ def _to_fp8(x, fp8_dtype):
     return x_fp8, inv_scale
 
 
+def _quantize_fp8_contiguous(x, dtype):
+    quantized, inverse_scale = _to_fp8(x, dtype)
+    return quantized.contiguous(), inverse_scale
+
+
+_INDUCTOR_FP8_WORKAROUND = torch.version.cuda is not None and torch.__version__.startswith("2.15.")
+if _INDUCTOR_FP8_WORKAROUND:
+    # BF16 activations and FP32 weights specialize on several projection shapes.
+    _quantize_fp8_contiguous = torch.compile(
+        _quantize_fp8_contiguous, dynamic=True, recompile_limit=64,
+    )
+
+
+@torch.library.custom_op("nanochat::quantize_fp8_contiguous", mutates_args=())
+def _quantize_fp8_op(x: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    return _quantize_fp8_contiguous(x, dtype)
+
+
+@_quantize_fp8_op.register_fake
+def _quantize_fp8_fake(x, dtype):
+    return (
+        torch.empty_like(x, dtype=dtype, memory_format=torch.contiguous_format),
+        x.new_empty((), dtype=torch.float32),
+    )
+
+
+def _use_triton_fp8(x):
+    return _HAS_TRITON and x.is_cuda and torch.cuda.get_device_capability(x.device) == (8, 9)
+
+
+def _quantize_fp8(x, dtype):
+    if _use_triton_fp8(x):
+        return quantize_fp8_op(x, dtype)
+    if (
+        _INDUCTOR_FP8_WORKAROUND
+        and x.is_cuda
+        and torch.cuda.get_device_capability(x.device) == (8, 9)
+    ):
+        return _quantize_fp8_op(x, dtype)
+    return _to_fp8(x, dtype)
+
+
+def _quantize_fp8_dual(x, dtype):
+    """Return (row_major_fp8, transposed_row_major_fp8, inv_scale)."""
+    if _use_triton_fp8(x):
+        return quantize_fp8_dual_op(x, dtype)
+    row_fp8, inv_scale = _quantize_fp8(x, dtype)
+    return row_fp8, row_fp8.t().contiguous(), inv_scale
+
+
 def _to_col_major(x):
     """Rearrange a 2D tensor's memory to column-major layout.
 
@@ -114,6 +178,8 @@ def _to_col_major(x):
     -> transpose back. The result has the same logical shape but column-major
     strides, e.g. a [M, N] tensor gets strides (1, M) instead of (N, 1).
     """
+    if _use_triton_fp8(x):
+        return transpose_copy_op(x).t()
     return x.t().contiguous().t()
 
 
@@ -129,11 +195,14 @@ class _Float8Matmul(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, input_2d, weight):
-        # Quantize both operands to e4m3 (higher precision format)
-        input_fp8, input_inv = _to_fp8(input_2d, torch.float8_e4m3fn)
-        weight_fp8, weight_inv = _to_fp8(weight, torch.float8_e4m3fn)
-        ctx.save_for_backward(input_fp8, input_inv, weight_fp8, weight_inv)
+    def forward(ctx, input_2d, weight, weight_fp8, weight_inv, weight_col):
+        # Quantize activations each microbatch and reuse the weight layouts when cached.
+        input_fp8, input_inv = _quantize_fp8(input_2d, torch.float8_e4m3fn)
+        ctx.has_cached_weight = weight_fp8 is not None
+        if not ctx.has_cached_weight:
+            weight_fp8, weight_inv = _quantize_fp8(weight, torch.float8_e4m3fn)
+        backward_weight = weight_col if ctx.has_cached_weight else weight_fp8
+        ctx.save_for_backward(input_fp8, input_inv, backward_weight, weight_inv)
 
         # output = input @ weight.T
         # input_fp8 is [B, K] contiguous = row-major (good for first arg)
@@ -154,15 +223,16 @@ class _Float8Matmul(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        in_fp8, in_inv, w_fp8, w_inv = ctx.saved_tensors
+        in_fp8, in_inv, saved_weight, w_inv = ctx.saved_tensors
 
         # === GEMM 1: grad_input = grad_output @ weight ===
         # Shapes: [B, N] @ [N, K] -> [B, K]
-        # Gradients use e5m2 (wider range), weights use e4m3 (higher precision)
-        go_fp8, go_inv = _to_fp8(grad_output, torch.float8_e5m2)
+        # Gradients use e5m2 (wider range), weights use e4m3 (higher precision).
+        # Quantize grad_output into both row-major and transposed layouts in one pass.
+        go_fp8, go_T, go_inv = _quantize_fp8_dual(grad_output, torch.float8_e5m2)
         # go_fp8 is [B, N] contiguous = row-major, good for first arg
-        # w_fp8 is [N, K] contiguous = row-major, need column-major for second arg
-        w_col = _to_col_major(w_fp8)
+        # The weight must be column-major for the second operand.
+        w_col = saved_weight if ctx.has_cached_weight else _to_col_major(saved_weight)
         grad_input = torch._scaled_mm(
             go_fp8,
             w_col,
@@ -174,10 +244,6 @@ class _Float8Matmul(torch.autograd.Function):
 
         # === GEMM 2: grad_weight = grad_output.T @ input ===
         # Shapes: [N, B] @ [B, K] -> [N, K]
-        # go_fp8 is [B, N] contiguous, we need go.T = [N, B] as first arg.
-        # Transposing gives column-major, but first arg needs row-major,
-        # so we must call .contiguous() to physically rearrange the memory.
-        go_T = go_fp8.t().contiguous()  # [N, B] row-major
         in_col = _to_col_major(in_fp8)    # [B, K] column-major
         grad_weight = torch._scaled_mm(
             go_T,
@@ -188,7 +254,7 @@ class _Float8Matmul(torch.autograd.Function):
             use_fast_accum=False,
         )
 
-        return grad_input, grad_weight
+        return grad_input, grad_weight, None, None, None
 
 
 class Float8Linear(nn.Linear):
@@ -198,6 +264,8 @@ class Float8Linear(nn.Linear):
     Only the matmul is performed in FP8 via the _Float8Matmul autograd function.
     """
 
+    _cached_weight = (None, None, None)
+
     def forward(self, input):
         # Cast input to COMPUTE_DTYPE (typically bf16) since _scaled_mm expects
         # reduced precision input, and we no longer rely on autocast to do this.
@@ -205,7 +273,7 @@ class Float8Linear(nn.Linear):
         # _scaled_mm only works on 2D tensors, so flatten batch dimensions
         orig_shape = input.shape
         input_2d = input.reshape(-1, orig_shape[-1])
-        output = _Float8Matmul.apply(input_2d, self.weight)
+        output = _Float8Matmul.apply(input_2d, self.weight, *self._cached_weight)
         output = output.reshape(*orig_shape[:-1], output.shape[-1])
         if self.bias is not None:
             output = output + self.bias.to(output.dtype)
@@ -237,6 +305,30 @@ class Float8LinearConfig:
                 f"Rowwise/axiswise recipes require the full torchao library."
             )
         return Float8LinearConfig()
+
+
+@torch.compile(dynamic=False)
+@torch.no_grad()
+def _quantize_weight_layouts(weight):
+    fp8_weight, fp8_weight_t, inverse_scale = _quantize_fp8_dual(weight, torch.float8_e4m3fn)
+    return fp8_weight, inverse_scale, fp8_weight_t.t()
+
+
+def cache_float8_weights(module, optimizer):
+    """Reuse quantized weights across microbatches of a training optimizer.
+
+    Call after loading and moving the model to its training device. The cache
+    is derived from the current weights and rebuilt after every optimizer step.
+    """
+    layers = [layer for layer in module.modules() if isinstance(layer, Float8Linear)]
+
+    def refresh(*_):
+        for layer in layers:
+            layer._cached_weight = _quantize_weight_layouts(layer.weight)
+
+    refresh()
+    optimizer.register_step_post_hook(refresh)
+    return len(layers)
 
 
 def convert_to_float8_training(module, *, config=None, module_filter_fn=None):

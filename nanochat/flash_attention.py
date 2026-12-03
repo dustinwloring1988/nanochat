@@ -3,7 +3,8 @@ Unified Flash Attention interface with automatic FA3/FA2/SDPA switching.
 
 Exports `flash_attn` module that matches the FA2/FA3 API, using:
 - Flash Attention 3 on Hopper (SM 90)
-- Flash Attention 2 on Ampere / Ada (SM 80-89)
+- Flash Attention 2 on Ampere / Ada (SM 80-89), with PyTorch's built-in
+  kernel for training when the external kernel is unavailable
 - PyTorch SDPA fallback on incompatible CUDA GPUs, MPS, and CPU
 
 Override with `NANOCHAT_FLASH_ATTN=fa2|fa3|sdpa`.
@@ -18,8 +19,27 @@ Usage (drop-in replacement for FA3):
     y = flash_attn.flash_attn_with_kvcache(q, k_cache, v_cache, k=k, v=v, ...)
 """
 import os
+from types import SimpleNamespace
+
 import torch
 import torch.nn.functional as F
+
+
+def _torch_fa2(q, k, v, causal=False, window_size=(-1, -1)):
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    from torch.nn.attention.varlen import varlen_attn
+
+    batch, query_len, heads, head_dim = q.shape
+    key_len = k.size(1)
+    offsets = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
+    window = (window_size[0], 0) if causal else window_size
+    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+        output = varlen_attn(
+            q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1),
+            offsets * query_len, offsets * key_len, query_len, key_len,
+            window_size=window, enable_gqa=heads != k.size(2),
+        )
+    return output.reshape(batch, query_len, heads, head_dim)
 
 
 # =============================================================================
@@ -32,8 +52,8 @@ def _load_flash_attention_kernel():
     pref = os.environ.get("NANOCHAT_FLASH_ATTN", "auto").lower()
     if pref == "sdpa":
         return None, None
+    major, _ = torch.cuda.get_device_capability()
     try:
-        major, _ = torch.cuda.get_device_capability()
         os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
         from kernels import get_kernel, has_kernel
 
@@ -47,9 +67,17 @@ def _load_flash_attention_kernel():
             if has_kernel(hf_kernel):
                 return get_kernel(hf_kernel).flash_attn_interface, "fa2"
 
-        return None, None
     except Exception:
-        return None, None
+        pass
+
+    if major == 8 and pref in ("auto", "fa2") and torch.backends.cuda.is_flash_attention_available():
+        try:
+            from torch.nn.attention.varlen import varlen_attn
+        except ImportError:
+            pass
+        else:
+            return SimpleNamespace(flash_attn_func=_torch_fa2), "fa2"
+    return None, None
 
 
 _fa3, _FA_KERNEL_VERSION = _load_flash_attention_kernel()
@@ -148,7 +176,8 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
     """
     Flash Attention with KV cache for inference.
 
-    FA3 updates k_cache/v_cache in-place. Our SDPA fallback does the same.
+    Flash Attention updates k_cache/v_cache in-place. The SDPA fallback does
+    the same and handles KV caching when using PyTorch's built-in Flash Attention.
 
     Args:
         q: Queries, shape (B, T_new, H, D)
@@ -161,7 +190,7 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
     Returns:
         Output tensor of shape (B, T_new, H, D)
     """
-    if USE_FA3 and q.is_cuda:
+    if USE_FA3 and q.is_cuda and hasattr(_fa3, "flash_attn_with_kvcache"):
         return _fa3.flash_attn_with_kvcache(
             q, k_cache, v_cache, k=k, v=v, cache_seqlens=cache_seqlens,
             causal=causal, window_size=window_size
@@ -195,7 +224,6 @@ def flash_attn_with_kvcache(q, k_cache, v_cache, k=None, v=None, cache_seqlens=N
 # =============================================================================
 # Export: flash_attn module interface (drop-in replacement for FA3)
 # =============================================================================
-from types import SimpleNamespace
 flash_attn = SimpleNamespace(
     flash_attn_func=flash_attn_func,
     flash_attn_with_kvcache=flash_attn_with_kvcache,
